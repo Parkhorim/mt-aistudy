@@ -140,3 +140,12 @@ export function suggestGrades(
 
 export const totalOf = (e: Pick<Evaluation, CriterionKey>): number =>
   e.practice + e.concept + e.authenticity;
+
+/** AI(Claude)가 서술형까지 읽고 만든 채점 초안 (저장되지 않음, 교사가 확인 후 적용) */
+export interface AiDraft {
+  practice: { grade: Grade; reason: string; evidence: string };
+  concept: { grade: Grade; reason: string; evidence: string };
+  authenticity: { grade: Grade; reason: string; evidence: string };
+  overallComment: string;
+  model: string;
+}

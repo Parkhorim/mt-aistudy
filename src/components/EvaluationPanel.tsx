@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { ClipboardCheck } from 'lucide-react';
+import { ClipboardCheck, Sparkles } from 'lucide-react';
 import { StudentSubmissionRecord } from '../types/simulator';
 import {
+  AiDraft,
   CRITERIA,
   CriterionKey,
   Evaluation,
@@ -10,7 +11,8 @@ import {
   suggestGrades,
   totalOf,
 } from '../utils/grading';
-import { saveEvaluation } from '../utils/storage';
+import { requestAiGrade, saveEvaluation } from '../utils/storage';
+import { isSupabaseConfigured } from '../lib/supabase';
 
 interface Props {
   record: StudentSubmissionRecord; // 지금 상세 보기에 열린 제출
@@ -36,6 +38,31 @@ export const EvaluationPanel: React.FC<Props> = ({ record, history, saved, isSam
   const [memo, setMemo] = useState<string>(saved?.memo ?? '');
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // AI 채점 초안 (저장되지 않음)
+  const [aiDraft, setAiDraft] = useState<AiDraft | null>(null);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string>('');
+  const aiAvailable = isSupabaseConfigured && !isSample;
+
+  const handleAi = async () => {
+    setAiLoading(true);
+    setAiError('');
+    const res = await requestAiGrade(record.id);
+    setAiLoading(false);
+    if (res.ok && res.draft) setAiDraft(res.draft);
+    else setAiError(res.error || 'AI 채점에 실패했습니다.');
+  };
+
+  const applyAiGrades = () => {
+    if (!aiDraft) return;
+    setGrades({
+      practice: aiDraft.practice.grade,
+      concept: aiDraft.concept.grade,
+      authenticity: aiDraft.authenticity.grade,
+    });
+    if (!memo.trim() && aiDraft.overallComment) setMemo(`[AI 초안] ${aiDraft.overallComment}`);
+  };
 
   const gradedSubmission = saved?.submissionId
     ? history.find((r) => r.id === saved.submissionId)
@@ -90,9 +117,51 @@ export const EvaluationPanel: React.FC<Props> = ({ record, history, saved, isSam
         </p>
       )}
 
+      <div className="p-3 rounded-lg bg-violet-50 border border-violet-200 space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleAi}
+            disabled={!aiAvailable || aiLoading}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white text-xs font-bold transition cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            {aiLoading ? 'AI가 서술형을 읽는 중… (10~40초)' : aiDraft ? 'AI 초안 다시 받기' : 'AI 초안 받기'}
+          </button>
+          {aiDraft && (
+            <button
+              type="button"
+              onClick={applyAiGrades}
+              className="px-3 py-1.5 rounded-lg bg-white border border-violet-400 text-violet-800 text-xs font-bold hover:bg-violet-100 transition cursor-pointer"
+            >
+              AI 등급 모두 적용
+            </button>
+          )}
+        </div>
+        <p className="text-[11px] text-violet-900">
+          {aiAvailable
+            ? 'Claude가 서술형까지 읽고 항목별 등급·이유·근거 문장을 제안합니다. 학번·이름은 보내지 않으며, 초안은 저장되지 않습니다.'
+            : isSample
+            ? '예시 데이터에는 AI 채점을 쓰지 않습니다.'
+            : 'AI 채점은 Supabase에 연결된 배포 사이트에서만 쓸 수 있습니다.'}
+        </p>
+        {aiError && (
+          <p role="alert" className="text-[11px] font-bold text-rose-700">
+            {aiError}
+          </p>
+        )}
+        {aiDraft?.overallComment && (
+          <p className="text-[11px] text-slate-700">
+            <span className="font-bold text-violet-900">AI 종합 의견 · </span>
+            {aiDraft.overallComment}
+          </p>
+        )}
+      </div>
+
       <div className="space-y-2.5">
         {CRITERIA.map((c) => {
           const s = suggestion[c.key];
+          const ai = aiDraft?.[c.key];
           const id = `grade-${record.id}-${c.key}`;
           return (
             <div key={c.key} className="p-3 rounded-lg bg-white border border-slate-200 space-y-1.5">
@@ -126,6 +195,12 @@ export const EvaluationPanel: React.FC<Props> = ({ record, history, saved, isSam
               <p className="text-[11px] text-slate-600">
                 <span className="font-bold text-slate-700">추천 {GRADE_LABEL[s.grade]}</span> · {s.reason}
               </p>
+              {ai && (
+                <p className="text-[11px] text-violet-900 bg-violet-50 border border-violet-100 rounded px-2 py-1">
+                  <span className="font-bold">AI 초안 {GRADE_LABEL[ai.grade]}</span> · {ai.reason}
+                  {ai.evidence && <span className="block text-violet-700">근거: “{ai.evidence}”</span>}
+                </p>
+              )}
               <p className="text-[11px] text-slate-500">기준: {c.guide[grades[c.key]]}</p>
             </div>
           );

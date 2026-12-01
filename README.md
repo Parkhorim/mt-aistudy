@@ -74,3 +74,17 @@ npm run dev
 ```sql
 delete from public.submissions where submitted_at < '2027-03-01';
 ```
+
+## 7. 교사 평가와 AI 채점 초안 (선택)
+
+교사 화면 **상세/소감**의 평가 칸에서 ① 실습 수행 · ② 개념 이해 · ③ 탐구 기록의 진정성을 상·중·하로 채점합니다. 평가를 저장하려면 Supabase SQL Editor에서 `supabase/002_evaluations.sql` 을 한 번 실행합니다.
+
+**AI 초안 받기** 버튼은 Claude가 서술형까지 읽고 항목별 등급·이유·근거 문장을 제안하는 기능입니다. 최종 등급은 교사가 확인해 저장합니다.
+
+1. [Anthropic 콘솔](https://console.anthropic.com)에서 API 키를 만들고 결제 수단을 등록합니다.
+2. Vercel → 프로젝트 → **Settings → Environment Variables** 에 `ANTHROPIC_API_KEY` 를 추가하고 **Redeploy** 합니다. 키는 서버 함수(`api/ai-grade.ts`)에서만 쓰이고 학생 화면에는 들어가지 않습니다.
+3. 교사 명단(teachers)에 있는 계정으로 로그인했을 때만 동작합니다.
+
+- **보내는 내용:** 미션·퀴즈 결과, 서술형, 붙여넣기 횟수. 학번과 이름은 보내지 않습니다.
+- **모델과 비용:** Claude Opus 5.5 (`claude-opus-5-5`), 학생 1명당 대략 수십 원 수준(서술형 길이에 따라 다름).
+- **주의:** AI는 글이 AI로 쓰였는지 판정하지 않습니다. 학생 글을 외부 AI로 보내는 것이므로 학교의 AI 활용·평가 지침을 먼저 확인하세요.

@@ -1,7 +1,7 @@
 import { ALGORITHMS, SCORED_ALGORITHMS } from '../data/algorithms';
 import { supabase } from '../lib/supabase';
 import { isReflectionComplete } from './writingCheck';
-import type { Evaluation, Grade } from './grading';
+import type { AiDraft, Evaluation, Grade } from './grading';
 import {
   AlgorithmId,
   AlgorithmProgress,
@@ -378,6 +378,39 @@ export async function fetchEvaluations(): Promise<{
   const map: Record<string, Evaluation> = {};
   for (const row of data as EvaluationRow[]) map[row.student_id] = evalFromRow(row);
   return { evaluations: map };
+}
+
+/**
+ * 교사용: AI 채점 초안 요청 (배포된 사이트의 /api/ai-grade 서버 함수)
+ * 학번·이름은 서버에서 빼고 서술형만 AI에게 보냅니다.
+ */
+export async function requestAiGrade(
+  submissionId: string
+): Promise<{ ok: boolean; draft?: AiDraft; error?: string }> {
+  if (!supabase) {
+    return { ok: false, error: 'AI 채점은 Supabase에 연결된 배포 사이트에서만 쓸 수 있습니다.' };
+  }
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  if (!token) return { ok: false, error: '교사 로그인이 필요합니다.' };
+
+  try {
+    const res = await fetch('/api/ai-grade', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ submissionId }),
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok || !body) {
+      if (res.status === 404 && !body) {
+        return { ok: false, error: 'AI 채점 서버를 찾지 못했습니다. 배포된 사이트에서 사용하세요.' };
+      }
+      return { ok: false, error: body?.error || `AI 채점 실패 (HTTP ${res.status})` };
+    }
+    return { ok: true, draft: body as AiDraft };
+  } catch {
+    return { ok: false, error: '네트워크 오류로 AI 채점을 받지 못했습니다.' };
+  }
 }
 
 /** 교사용: 평가 저장 (학번당 1건, 다시 저장하면 덮어씀) */
