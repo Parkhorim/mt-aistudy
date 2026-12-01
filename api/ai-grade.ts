@@ -257,11 +257,11 @@ const GRADE_DRAFT_SCHEMA = {
   additionalProperties: false,
 };
 
-// 한 번 찾은 모델은 함수가 살아 있는 동안 기억
-let resolvedGeminiModel: string | null = null;
+// 이 함수 인스턴스에서 한 번 성공한 모델은 다음 요청에 먼저 씀
+let workingGeminiModel: string | null = null;
 
-/** 이 키로 쓸 수 있는 모델 중 가장 새로운 정식 Flash 모델 (없으면 다른 생성 모델) */
-async function pickGeminiModel(ai: GoogleGenAI): Promise<string | null> {
+/** 이 키로 쓸 수 있는 Flash 모델 후보 (정식 최신순 → 미리보기). 최대 4개 */
+async function listGeminiCandidates(ai: GoogleGenAI): Promise<string[]> {
   const started = Date.now();
   const names: string[] = [];
   const pager = await ai.models.list();
@@ -273,44 +273,15 @@ async function pickGeminiModel(ai: GoogleGenAI): Promise<string | null> {
   const unstable = /(preview|exp|latest)/i;
   const version = (n: string) => parseFloat(n.match(/gemini-(\d+(?:\.\d+)?)/)?.[1] ?? '0');
   const byNewest = (a: string, b: string) => version(b) - version(a) || a.length - b.length;
-
-  console.log(`[ai-grade] listed ${names.length} models in ${Date.now() - started}ms`);
   const flash = names.filter((n) => /gemini/i.test(n) && /flash/i.test(n) && !excluded.test(n));
-  const stableFlash = flash.filter((n) => !unstable.test(n)).sort(byNewest);
-  if (stableFlash.length) return stableFlash[0];
-  if (flash.length) return flash.sort(byNewest)[0];
-  const anyGemini = names.filter((n) => /gemini/i.test(n) && !excluded.test(n)).sort(byNewest);
-  return anyGemini[0] ?? null;
-}
-
-async function gradeWithGemini(prompt: string): Promise<GradeResult> {
-  const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-  // 모델은 Vercel 환경변수 GEMINI_MODEL 로 정할 수 있음. 없거나 못 찾으면 쓸 수 있는 Flash 모델을 자동 선택
-  let model = resolvedGeminiModel || process.env.GEMINI_MODEL || '';
-  try {
-    if (!model) {
-      model = (await pickGeminiModel(ai)) ?? '';
-      if (!model) {
-        return { status: 500, error: '이 Gemini 키로 쓸 수 있는 생성 모델을 찾지 못했습니다. AI Studio에서 키를 확인하세요.' };
-      }
-      resolvedGeminiModel = model;
-    }
-    return await runGemini(ai, model, prompt);
-  } catch (err) {
-    // 지정한 모델이 없으면 한 번만 자동으로 다른 모델을 골라 다시 시도
-    if (err instanceof ApiError && err.status === 404) {
-      try {
-        const picked = await pickGeminiModel(ai);
-        if (picked && picked !== model) {
-          resolvedGeminiModel = picked;
-          return await runGemini(ai, picked, prompt);
-        }
-      } catch (retryErr) {
-        return geminiError(retryErr, model);
-      }
-    }
-    return geminiError(err, model);
-  }
+  const ordered = [
+    ...flash.filter((n) => !unstable.test(n)).sort(byNewest),
+    ...flash.filter((n) => unstable.test(n)).sort(byNewest),
+  ];
+  console.log(
+    `[ai-grade] listed ${names.length} models in ${Date.now() - started}ms; candidates=${ordered.slice(0, 4).join(',')}`
+  );
+  return ordered.slice(0, 4);
 }
 
 /** 짧은 채점 작업이라 생각(thinking)을 줄여 응답 시간을 줄임 */
@@ -321,35 +292,100 @@ function thinkingFor(model: string): ThinkingConfig | undefined {
   return undefined;
 }
 
-async function runGemini(ai: GoogleGenAI, model: string, prompt: string): Promise<GradeResult> {
-  {
-    const started = Date.now();
-    const response = await ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
-        systemInstruction: SYSTEM,
-        responseMimeType: 'application/json',
-        responseJsonSchema: GRADE_DRAFT_SCHEMA,
-        thinkingConfig: thinkingFor(model),
-      },
-    });
-    console.log(`[ai-grade] gemini model=${model} took=${Date.now() - started}ms`);
-    if (response.candidates?.[0]?.finishReason === FinishReason.SAFETY) {
-      return { status: 502, error: 'AI가 이 기록의 채점을 거절했습니다. 직접 채점해 주세요.' };
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(response.text ?? '');
-    } catch {
-      return { status: 502, error: 'AI 응답을 읽지 못했습니다. 다시 시도해 주세요.' };
-    }
-    const checked = GradeDraft.safeParse(parsed);
-    if (!checked.success) {
-      return { status: 502, error: 'AI 응답 형식이 맞지 않습니다. 다시 시도해 주세요.' };
-    }
-    return { draft: checked.data, model: response.modelVersion || model };
+/** 다른 모델로 넘어가 볼 만한 실패인지 (한도 초과·모델 없음·서버 오류·시간 초과) */
+function shouldTryNext(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status === 404 || err.status === 429 || err.status >= 500;
+  return true; // 시간 초과·네트워크 오류 등
+}
+
+async function gradeWithGemini(prompt: string): Promise<GradeResult> {
+  // SDK 기본값은 실패 시 최대 5번·최대 60초 간격으로 재시도해서, 한도 초과가 2분 넘는 대기로 이어짐.
+  // 재시도는 끄고, 요청마다 40초 제한을 두고, 실패하면 다른 모델로 넘어감
+  const ai = new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY,
+    httpOptions: { timeout: 40_000, retryOptions: { attempts: 1 } },
+  });
+  const deadline = Date.now() + 100_000; // 서버 함수 제한(120초) 안에서 끝내기
+
+  let candidates: string[] = [];
+  if (workingGeminiModel) candidates.push(workingGeminiModel);
+  if (process.env.GEMINI_MODEL) candidates.push(process.env.GEMINI_MODEL);
+  try {
+    if (candidates.length === 0) candidates = await listGeminiCandidates(ai);
+  } catch (err) {
+    return geminiError(err, '(모델 목록)');
   }
+  if (candidates.length === 0) {
+    return { status: 500, error: '이 Gemini 키로 쓸 수 있는 Flash 모델을 찾지 못했습니다. AI Studio에서 키를 확인하세요.' };
+  }
+
+  let lastErr: unknown = null;
+  let listed = !workingGeminiModel && !process.env.GEMINI_MODEL;
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    if (Date.now() > deadline - 15_000) break;
+    try {
+      const result = await runGemini(ai, model, prompt);
+      if (!('error' in result)) workingGeminiModel = model;
+      return result;
+    } catch (err) {
+      lastErr = err;
+      const status = err instanceof ApiError ? err.status : (err as Error)?.name || 'error';
+      console.log(`[ai-grade] gemini model=${model} failed (${status})`);
+      if (!shouldTryNext(err)) return geminiError(err, model);
+      if (model === workingGeminiModel) workingGeminiModel = null;
+      // 지정·기억한 모델이 실패하면 목록에서 후보를 더 가져옴
+      if (!listed && i === candidates.length - 1) {
+        listed = true;
+        try {
+          const more = (await listGeminiCandidates(ai)).filter((m) => !candidates.includes(m));
+          candidates.push(...more);
+        } catch {
+          // 목록 조회도 실패하면 마지막 오류로 안내
+        }
+      }
+    }
+  }
+  if (lastErr instanceof ApiError && lastErr.status === 429) {
+    return {
+      status: 429,
+      error: 'Gemini 무료 사용량(요청 한도)을 모든 후보 모델에서 넘었습니다. 잠시 후 다시 시도하거나, AI Studio에서 결제를 연결하세요.',
+    };
+  }
+  if (lastErr && !(lastErr instanceof ApiError)) {
+    return { status: 504, error: 'Gemini 응답이 너무 오래 걸렸습니다. 잠시 후 다시 시도하세요.' };
+  }
+  return geminiError(lastErr, candidates.join(', '));
+}
+
+/** 모델 하나로 채점. 실패하면 예외를 던져 다음 모델로 넘어가게 함 */
+async function runGemini(ai: GoogleGenAI, model: string, prompt: string): Promise<GradeResult> {
+  const started = Date.now();
+  const response = await ai.models.generateContent({
+    model,
+    contents: prompt,
+    config: {
+      systemInstruction: SYSTEM,
+      responseMimeType: 'application/json',
+      responseJsonSchema: GRADE_DRAFT_SCHEMA,
+      thinkingConfig: thinkingFor(model),
+    },
+  });
+  console.log(`[ai-grade] gemini model=${model} took=${Date.now() - started}ms`);
+  if (response.candidates?.[0]?.finishReason === FinishReason.SAFETY) {
+    return { status: 502, error: 'AI가 이 기록의 채점을 거절했습니다. 직접 채점해 주세요.' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(response.text ?? '');
+  } catch {
+    return { status: 502, error: 'AI 응답을 읽지 못했습니다. 다시 시도해 주세요.' };
+  }
+  const checked = GradeDraft.safeParse(parsed);
+  if (!checked.success) {
+    return { status: 502, error: 'AI 응답 형식이 맞지 않습니다. 다시 시도해 주세요.' };
+  }
+  return { draft: checked.data, model: response.modelVersion || model };
 }
 
 function geminiError(err: unknown, model: string): GradeResult {
