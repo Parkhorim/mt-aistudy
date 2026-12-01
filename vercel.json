@@ -1,6 +1,6 @@
 {
   "functions": {
-    "api/ai-grade.ts": { "maxDuration": 60 }
+    "api/ai-grade.ts": { "maxDuration": 120 }
   },
   "rewrites": [
     {

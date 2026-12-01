@@ -405,6 +405,9 @@ export async function requestAiGrade(
       if (res.status === 404 && !body) {
         return { ok: false, error: 'AI 채점 서버를 찾지 못했습니다. 배포된 사이트에서 사용하세요.' };
       }
+      if (res.status === 504) {
+        return { ok: false, error: 'AI 응답이 너무 오래 걸려 시간이 초과되었습니다. 잠시 후 다시 눌러 주세요.' };
+      }
       return { ok: false, error: body?.error || `AI 채점 실패 (HTTP ${res.status})` };
     }
     return { ok: true, draft: body as AiDraft };

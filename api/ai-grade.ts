@@ -13,7 +13,8 @@
  */
 import Anthropic from '@anthropic-ai/sdk';
 import { betaZodOutputFormat } from '@anthropic-ai/sdk/helpers/beta/zod';
-import { ApiError, FinishReason, GoogleGenAI } from '@google/genai';
+import { ApiError, FinishReason, GoogleGenAI, ThinkingLevel } from '@google/genai';
+import type { ThinkingConfig } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 
@@ -261,6 +262,7 @@ let resolvedGeminiModel: string | null = null;
 
 /** 이 키로 쓸 수 있는 모델 중 가장 새로운 정식 Flash 모델 (없으면 다른 생성 모델) */
 async function pickGeminiModel(ai: GoogleGenAI): Promise<string | null> {
+  const started = Date.now();
   const names: string[] = [];
   const pager = await ai.models.list();
   for await (const m of pager) {
@@ -272,6 +274,7 @@ async function pickGeminiModel(ai: GoogleGenAI): Promise<string | null> {
   const version = (n: string) => parseFloat(n.match(/gemini-(\d+(?:\.\d+)?)/)?.[1] ?? '0');
   const byNewest = (a: string, b: string) => version(b) - version(a) || a.length - b.length;
 
+  console.log(`[ai-grade] listed ${names.length} models in ${Date.now() - started}ms`);
   const flash = names.filter((n) => /gemini/i.test(n) && /flash/i.test(n) && !excluded.test(n));
   const stableFlash = flash.filter((n) => !unstable.test(n)).sort(byNewest);
   if (stableFlash.length) return stableFlash[0];
@@ -310,8 +313,17 @@ async function gradeWithGemini(prompt: string): Promise<GradeResult> {
   }
 }
 
+/** 짧은 채점 작업이라 생각(thinking)을 줄여 응답 시간을 줄임 */
+function thinkingFor(model: string): ThinkingConfig | undefined {
+  const v = parseFloat(model.match(/gemini-(\d+(?:\.\d+)?)/)?.[1] ?? '0');
+  if (v >= 3) return { thinkingLevel: ThinkingLevel.LOW };
+  if (v >= 2.5) return { thinkingBudget: 512 };
+  return undefined;
+}
+
 async function runGemini(ai: GoogleGenAI, model: string, prompt: string): Promise<GradeResult> {
   {
+    const started = Date.now();
     const response = await ai.models.generateContent({
       model,
       contents: prompt,
@@ -319,8 +331,10 @@ async function runGemini(ai: GoogleGenAI, model: string, prompt: string): Promis
         systemInstruction: SYSTEM,
         responseMimeType: 'application/json',
         responseJsonSchema: GRADE_DRAFT_SCHEMA,
+        thinkingConfig: thinkingFor(model),
       },
     });
+    console.log(`[ai-grade] gemini model=${model} took=${Date.now() - started}ms`);
     if (response.candidates?.[0]?.finishReason === FinishReason.SAFETY) {
       return { status: 502, error: 'AI가 이 기록의 채점을 거절했습니다. 직접 채점해 주세요.' };
     }
