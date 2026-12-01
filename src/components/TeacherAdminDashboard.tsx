@@ -55,8 +55,20 @@ import {
   SAMPLE_SUBMISSIONS,
   SubmissionHistory,
 } from '../utils/storage';
-import { CRITERIA, Evaluation, totalOf } from '../utils/grading';
+import { CRITERIA, Evaluation, GRADE_LABEL, totalOf } from '../utils/grading';
 import { EvaluationPanel } from './EvaluationPanel';
+
+/** CSV를 엑셀에서 한글이 깨지지 않게(BOM) 내려받기 */
+function saveCsv(headers: string[], rows: string[], kind: string) {
+  const csvContent = String.fromCharCode(0xfeff) + [headers.join(','), ...rows].join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `고1정보_기계학습시뮬레이터_${kind}_${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 /** 같은 학번의 모든 제출에서 쓰인 서로 다른 이름 */
 function distinctNames(list: StudentSubmissionRecord[]): string[] {
@@ -370,14 +382,42 @@ export const TeacherAdminDashboard: React.FC = () => {
         .join(',');
     });
 
-    const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `고1정보_기계학습시뮬레이터_제출현황_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    saveCsv(headers, rows, '제출현황');
+  };
+
+  /** 성적 입력용: 학번·이름과 평가 점수만 담은 간단한 파일 (학번순) */
+  const handleDownloadGradesCsv = () => {
+    const escapeCsv = (val: string | number) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const headers = [
+      '학번',
+      '이름',
+      '학반',
+      ...CRITERIA.map((c) => `${c.short}(3점)`),
+      ...CRITERIA.map((c) => `${c.short}_등급`),
+      '합계(9점)',
+      '메모',
+      '평가상태',
+      '평가일시',
+    ];
+    const sorted = [...combinedRecords].sort((a, b) => a.studentId.localeCompare(b.studentId, 'ko'));
+    const rows = sorted.map((r) => {
+      const ev = evaluations[r.studentId];
+      const cells: (string | number)[] = ev
+        ? [
+            r.studentId,
+            r.name,
+            r.schoolClass,
+            ...CRITERIA.map((c) => ev[c.key]),
+            ...CRITERIA.map((c) => GRADE_LABEL[ev[c.key]]),
+            totalOf(ev),
+            ev.memo,
+            ev.submissionId === r.id ? '채점완료' : '채점완료(이전 제출 기준 · 최신 제출 확인 필요)',
+            new Date(ev.updatedAt).toLocaleString('ko-KR'),
+          ]
+        : [r.studentId, r.name, r.schoolClass, ...CRITERIA.map(() => ''), ...CRITERIA.map(() => ''), '', '', '미채점', ''];
+      return cells.map(escapeCsv).join(',');
+    });
+    saveCsv(headers, rows, '평가결과');
   };
 
   if (!authenticated) {
@@ -518,6 +558,14 @@ export const TeacherAdminDashboard: React.FC = () => {
             >
               <FileSpreadsheet className="w-4 h-4" />
               엑셀(CSV) 채점표 다운로드
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadGradesCsv}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-white border border-emerald-600 text-emerald-700 hover:bg-emerald-50 transition cursor-pointer"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              평가 결과만 다운로드
             </button>
           </div>
         </div>
