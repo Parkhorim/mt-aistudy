@@ -256,11 +256,62 @@ const GRADE_DRAFT_SCHEMA = {
   additionalProperties: false,
 };
 
+// 한 번 찾은 모델은 함수가 살아 있는 동안 기억
+let resolvedGeminiModel: string | null = null;
+
+/** 이 키로 쓸 수 있는 모델 중 가장 새로운 정식 Flash 모델 (없으면 다른 생성 모델) */
+async function pickGeminiModel(ai: GoogleGenAI): Promise<string | null> {
+  const names: string[] = [];
+  const pager = await ai.models.list();
+  for await (const m of pager) {
+    if (!m.name || !(m.supportedActions ?? []).includes('generateContent')) continue;
+    names.push(m.name.replace(/^models\//, ''));
+  }
+  const excluded = /(lite|image|tts|live|audio|embed|vision|learnlm|gemma|computer|robotics)/i;
+  const unstable = /(preview|exp|latest)/i;
+  const version = (n: string) => parseFloat(n.match(/gemini-(\d+(?:\.\d+)?)/)?.[1] ?? '0');
+  const byNewest = (a: string, b: string) => version(b) - version(a) || a.length - b.length;
+
+  const flash = names.filter((n) => /gemini/i.test(n) && /flash/i.test(n) && !excluded.test(n));
+  const stableFlash = flash.filter((n) => !unstable.test(n)).sort(byNewest);
+  if (stableFlash.length) return stableFlash[0];
+  if (flash.length) return flash.sort(byNewest)[0];
+  const anyGemini = names.filter((n) => /gemini/i.test(n) && !excluded.test(n)).sort(byNewest);
+  return anyGemini[0] ?? null;
+}
+
 async function gradeWithGemini(prompt: string): Promise<GradeResult> {
-  // 모델은 Vercel 환경변수 GEMINI_MODEL 로 바꿀 수 있음
-  const model = process.env.GEMINI_MODEL || 'gemini-flash-latest';
   const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  // 모델은 Vercel 환경변수 GEMINI_MODEL 로 정할 수 있음. 없거나 못 찾으면 쓸 수 있는 Flash 모델을 자동 선택
+  let model = resolvedGeminiModel || process.env.GEMINI_MODEL || '';
   try {
+    if (!model) {
+      model = (await pickGeminiModel(ai)) ?? '';
+      if (!model) {
+        return { status: 500, error: '이 Gemini 키로 쓸 수 있는 생성 모델을 찾지 못했습니다. AI Studio에서 키를 확인하세요.' };
+      }
+      resolvedGeminiModel = model;
+    }
+    return await runGemini(ai, model, prompt);
+  } catch (err) {
+    // 지정한 모델이 없으면 한 번만 자동으로 다른 모델을 골라 다시 시도
+    if (err instanceof ApiError && err.status === 404) {
+      try {
+        const picked = await pickGeminiModel(ai);
+        if (picked && picked !== model) {
+          resolvedGeminiModel = picked;
+          return await runGemini(ai, picked, prompt);
+        }
+      } catch (retryErr) {
+        return geminiError(retryErr, model);
+      }
+    }
+    return geminiError(err, model);
+  }
+}
+
+async function runGemini(ai: GoogleGenAI, model: string, prompt: string): Promise<GradeResult> {
+  {
     const response = await ai.models.generateContent({
       model,
       contents: prompt,
@@ -284,25 +335,27 @@ async function gradeWithGemini(prompt: string): Promise<GradeResult> {
       return { status: 502, error: 'AI 응답 형식이 맞지 않습니다. 다시 시도해 주세요.' };
     }
     return { draft: checked.data, model: response.modelVersion || model };
-  } catch (err) {
-    if (err instanceof ApiError) {
-      if (err.status === 400 || err.status === 401 || err.status === 403) {
-        return {
-          status: 500,
-          error: `Gemini 요청이 거부되었습니다 (${err.status}). Vercel 의 GEMINI_API_KEY 를 확인하세요.`,
-        };
-      }
-      if (err.status === 404) {
-        return {
-          status: 500,
-          error: `Gemini 모델 '${model}' 을 찾지 못했습니다. Vercel 환경변수 GEMINI_MODEL 에 쓸 수 있는 모델 이름을 넣으세요.`,
-        };
-      }
-      if (err.status === 429) {
-        return { status: 429, error: 'Gemini 무료 사용량 또는 요청 한도를 넘었습니다. 잠시 후 다시 시도하세요.' };
-      }
-      return { status: 502, error: `Gemini 요청 오류 (${err.status}): ${err.message}` };
-    }
-    return { status: 500, error: 'AI 채점 중 알 수 없는 오류가 났습니다.' };
   }
+}
+
+function geminiError(err: unknown, model: string): GradeResult {
+  if (err instanceof ApiError) {
+    if (err.status === 400 || err.status === 401 || err.status === 403) {
+      return {
+        status: 500,
+        error: `Gemini 요청이 거부되었습니다 (${err.status}). Vercel 의 GEMINI_API_KEY 를 확인하세요.`,
+      };
+    }
+    if (err.status === 404) {
+      return {
+        status: 500,
+        error: `Gemini 모델 '${model}' 을 찾지 못했고, 대신 쓸 모델도 찾지 못했습니다. Vercel 환경변수 GEMINI_MODEL 에 쓸 수 있는 모델 이름을 넣으세요.`,
+      };
+    }
+    if (err.status === 429) {
+      return { status: 429, error: 'Gemini 무료 사용량 또는 요청 한도를 넘었습니다. 잠시 후 다시 시도하세요.' };
+    }
+    return { status: 502, error: `Gemini 요청 오류 (${err.status}): ${err.message}` };
+  }
+  return { status: 500, error: 'AI 채점 중 알 수 없는 오류가 났습니다.' };
 }
