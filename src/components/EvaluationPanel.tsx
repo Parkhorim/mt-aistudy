@@ -140,7 +140,7 @@ export const EvaluationPanel: React.FC<Props> = ({ record, history, saved, isSam
         </div>
         <p className="text-[11px] text-violet-900">
           {aiAvailable
-            ? 'Claude가 서술형까지 읽고 항목별 등급·이유·근거 문장을 제안합니다. 학번·이름은 보내지 않으며, 초안은 저장되지 않습니다.'
+            ? 'AI가 서술형까지 읽고 항목별 등급·이유·근거 문장을 제안합니다. 학번·이름은 보내지 않으며, 초안은 저장되지 않습니다.'
             : isSample
             ? '예시 데이터에는 AI 채점을 쓰지 않습니다.'
             : 'AI 채점은 Supabase에 연결된 배포 사이트에서만 쓸 수 있습니다.'}

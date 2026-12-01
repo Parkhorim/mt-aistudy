@@ -3,13 +3,17 @@
  *
  * - 학생 화면에서는 호출할 수 없음: 교사 로그인 토큰으로 is_teacher() 를 확인
  * - 제출 기록은 교사 권한(RLS)으로 읽음
- * - Claude 에게는 학번·이름을 보내지 않고, 점수와 서술형 내용만 보냄
+ * - AI 에게는 학번·이름을 보내지 않고, 점수와 서술형 내용만 보냄
  * - 결과는 "초안"일 뿐이며 저장하지 않음 (교사가 확인 후 평가 칸에서 저장)
  *
- * 필요한 Vercel 환경변수: ANTHROPIC_API_KEY (+ 이미 있는 VITE_SUPABASE_URL, VITE_SUPABASE_PUBLISHABLE_KEY)
+ * Vercel 환경변수 (둘 중 하나):
+ *   GEMINI_API_KEY    → Google Gemini 사용 (선택: GEMINI_MODEL, 기본 gemini-flash-latest)
+ *   ANTHROPIC_API_KEY → Claude 사용 (GEMINI_API_KEY 가 없을 때)
+ * 이미 있는 VITE_SUPABASE_URL, VITE_SUPABASE_PUBLISHABLE_KEY 도 함께 씀
  */
 import Anthropic from '@anthropic-ai/sdk';
 import { betaZodOutputFormat } from '@anthropic-ai/sdk/helpers/beta/zod';
+import { ApiError, FinishReason, GoogleGenAI } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 
@@ -126,9 +130,10 @@ export async function POST(request: Request): Promise<Response> {
   if (!supabaseUrl || !supabaseKey) {
     return json(500, { error: '서버에 Supabase 설정이 없습니다.' });
   }
-  if (!process.env.ANTHROPIC_API_KEY) {
+  if (!process.env.GEMINI_API_KEY && !process.env.ANTHROPIC_API_KEY) {
     return json(500, {
-      error: 'AI 채점을 쓰려면 Vercel 환경변수 ANTHROPIC_API_KEY 를 등록하고 다시 배포하세요.',
+      error:
+        'AI 채점을 쓰려면 Vercel 환경변수 GEMINI_API_KEY (Google AI Studio) 또는 ANTHROPIC_API_KEY 를 등록하고 다시 배포하세요.',
     });
   }
 
@@ -168,8 +173,34 @@ export async function POST(request: Request): Promise<Response> {
   if (!row) return json(404, { error: '제출 기록을 찾지 못했습니다.' });
 
   const student = buildStudentText(row);
-  const client = new Anthropic();
+  const prompt = `${RUBRIC}\n\n아래 학생 기록을 위 기준으로 채점한 초안을 만들어 주세요.\n\n<학생기록>\n${student.text}\n</학생기록>`;
 
+  // GEMINI_API_KEY 가 있으면 Gemini, 없으면 Claude
+  const result = process.env.GEMINI_API_KEY ? await gradeWithGemini(prompt) : await gradeWithClaude(prompt);
+  if ('error' in result) return json(result.status, { error: result.error });
+
+  const { draft, model } = result;
+  const toResult = (c: z.infer<typeof Criterion>) => ({
+    grade: GRADE_NUM[c.grade],
+    reason: c.reason,
+    evidence: c.evidence,
+  });
+  return json(200, {
+    practice: toResult(draft.practice),
+    concept: toResult(draft.concept),
+    authenticity: toResult(draft.authenticity),
+    overallComment: draft.overall_comment,
+    model,
+  });
+}
+
+type GradeResult =
+  | { draft: z.infer<typeof GradeDraft>; model: string }
+  | { error: string; status: number };
+
+/* ───────── Claude (ANTHROPIC_API_KEY) ───────── */
+async function gradeWithClaude(prompt: string): Promise<GradeResult> {
+  const client = new Anthropic();
   try {
     const response = await client.beta.messages.parse({
       model: 'claude-opus-5-5',
@@ -178,48 +209,100 @@ export async function POST(request: Request): Promise<Response> {
       fallbacks: 'default',
       system: SYSTEM,
       output_config: { effort: 'medium', format: betaZodOutputFormat(GradeDraft) },
-      messages: [
-        {
-          role: 'user',
-          content: `${RUBRIC}\n\n아래 학생 기록을 위 기준으로 채점한 초안을 만들어 주세요.\n\n<학생기록>\n${student.text}\n</학생기록>`,
-        },
-      ],
+      messages: [{ role: 'user', content: prompt }],
     });
-
     if (response.stop_reason === 'refusal') {
-      return json(502, { error: 'AI가 이 기록의 채점을 거절했습니다. 직접 채점해 주세요.' });
+      return { status: 502, error: 'AI가 이 기록의 채점을 거절했습니다. 직접 채점해 주세요.' };
     }
-    const draft = response.parsed_output;
-    if (!draft) {
-      return json(502, { error: 'AI 응답을 읽지 못했습니다. 다시 시도해 주세요.' });
+    if (!response.parsed_output) {
+      return { status: 502, error: 'AI 응답을 읽지 못했습니다. 다시 시도해 주세요.' };
     }
-
-    const toResult = (c: z.infer<typeof Criterion>) => ({
-      grade: GRADE_NUM[c.grade],
-      reason: c.reason,
-      evidence: c.evidence,
-    });
-    return json(200, {
-      practice: toResult(draft.practice),
-      concept: toResult(draft.concept),
-      authenticity: toResult(draft.authenticity),
-      overallComment: draft.overall_comment,
-      model: response.model,
-      usage: {
-        inputTokens: response.usage.input_tokens,
-        outputTokens: response.usage.output_tokens,
-      },
-    });
+    return { draft: response.parsed_output, model: response.model };
   } catch (err) {
     if (err instanceof Anthropic.AuthenticationError) {
-      return json(500, { error: 'ANTHROPIC_API_KEY 가 올바르지 않습니다. Vercel 환경변수를 확인하세요.' });
+      return { status: 500, error: 'ANTHROPIC_API_KEY 가 올바르지 않습니다. Vercel 환경변수를 확인하세요.' };
     }
     if (err instanceof Anthropic.RateLimitError) {
-      return json(429, { error: 'AI 요청이 너무 많습니다. 잠시 후 다시 시도하세요.' });
+      return { status: 429, error: 'AI 요청이 너무 많습니다. 잠시 후 다시 시도하세요.' };
     }
     if (err instanceof Anthropic.APIError) {
-      return json(502, { error: `AI 요청 오류 (${err.status ?? '알 수 없음'}): ${err.message}` });
+      return { status: 502, error: `AI 요청 오류 (${err.status ?? '알 수 없음'}): ${err.message}` };
     }
-    return json(500, { error: 'AI 채점 중 알 수 없는 오류가 났습니다.' });
+    return { status: 500, error: 'AI 채점 중 알 수 없는 오류가 났습니다.' };
+  }
+}
+
+/* ───────── Gemini (GEMINI_API_KEY, Google AI Studio 키) ───────── */
+const CRITERION_SCHEMA = {
+  type: 'object',
+  properties: {
+    grade: { type: 'string', enum: ['상', '중', '하'] },
+    reason: { type: 'string' },
+    evidence: { type: 'string' },
+  },
+  required: ['grade', 'reason', 'evidence'],
+  additionalProperties: false,
+};
+
+const GRADE_DRAFT_SCHEMA = {
+  type: 'object',
+  properties: {
+    practice: CRITERION_SCHEMA,
+    concept: CRITERION_SCHEMA,
+    authenticity: CRITERION_SCHEMA,
+    overall_comment: { type: 'string' },
+  },
+  required: ['practice', 'concept', 'authenticity', 'overall_comment'],
+  additionalProperties: false,
+};
+
+async function gradeWithGemini(prompt: string): Promise<GradeResult> {
+  // 모델은 Vercel 환경변수 GEMINI_MODEL 로 바꿀 수 있음
+  const model = process.env.GEMINI_MODEL || 'gemini-flash-latest';
+  const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  try {
+    const response = await ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        systemInstruction: SYSTEM,
+        responseMimeType: 'application/json',
+        responseJsonSchema: GRADE_DRAFT_SCHEMA,
+      },
+    });
+    if (response.candidates?.[0]?.finishReason === FinishReason.SAFETY) {
+      return { status: 502, error: 'AI가 이 기록의 채점을 거절했습니다. 직접 채점해 주세요.' };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(response.text ?? '');
+    } catch {
+      return { status: 502, error: 'AI 응답을 읽지 못했습니다. 다시 시도해 주세요.' };
+    }
+    const checked = GradeDraft.safeParse(parsed);
+    if (!checked.success) {
+      return { status: 502, error: 'AI 응답 형식이 맞지 않습니다. 다시 시도해 주세요.' };
+    }
+    return { draft: checked.data, model: response.modelVersion || model };
+  } catch (err) {
+    if (err instanceof ApiError) {
+      if (err.status === 400 || err.status === 401 || err.status === 403) {
+        return {
+          status: 500,
+          error: `Gemini 요청이 거부되었습니다 (${err.status}). Vercel 의 GEMINI_API_KEY 를 확인하세요.`,
+        };
+      }
+      if (err.status === 404) {
+        return {
+          status: 500,
+          error: `Gemini 모델 '${model}' 을 찾지 못했습니다. Vercel 환경변수 GEMINI_MODEL 에 쓸 수 있는 모델 이름을 넣으세요.`,
+        };
+      }
+      if (err.status === 429) {
+        return { status: 429, error: 'Gemini 무료 사용량 또는 요청 한도를 넘었습니다. 잠시 후 다시 시도하세요.' };
+      }
+      return { status: 502, error: `Gemini 요청 오류 (${err.status}): ${err.message}` };
+    }
+    return { status: 500, error: 'AI 채점 중 알 수 없는 오류가 났습니다.' };
   }
 }
