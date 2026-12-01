@@ -49,11 +49,14 @@ function getStudentPasteTotals(rec: StudentSubmissionRecord): { count: number; c
 }
 import {
   deleteSubmission,
+  fetchEvaluations,
   fetchSubmissionsFromCloud,
   getAdminPin,
   SAMPLE_SUBMISSIONS,
   SubmissionHistory,
 } from '../utils/storage';
+import { CRITERIA, Evaluation, totalOf } from '../utils/grading';
+import { EvaluationPanel } from './EvaluationPanel';
 
 /** 같은 학번의 모든 제출에서 쓰인 서로 다른 이름 */
 function distinctNames(list: StudentSubmissionRecord[]): string[] {
@@ -97,11 +100,16 @@ export const TeacherAdminDashboard: React.FC = () => {
   const [selectedStudent, setSelectedStudent] =
     useState<StudentSubmissionRecord | null>(null);
 
+  const [evaluations, setEvaluations] = useState<Record<string, Evaluation>>({});
+  const [evalNotice, setEvalNotice] = useState<string>('');
+
   const refreshData = async () => {
     setLoading(true);
-    const res = await fetchSubmissionsFromCloud();
+    const [res, ev] = await Promise.all([fetchSubmissionsFromCloud(), fetchEvaluations()]);
     setRecords(res.records);
     setHistory(res.history);
+    setEvaluations(ev.evaluations);
+    setEvalNotice(ev.error || '');
     if (res.fromCloud) {
       setCloudStatus(
         `Supabase 실시간 연결됨 · 마지막 갱신 ${new Date().toLocaleTimeString('ko-KR')}`
@@ -281,6 +289,10 @@ export const TeacherAdminDashboard: React.FC = () => {
       '모든제출_붙여넣기_횟수',
       '모든제출_붙여넣기_글자수',
       '작성과정_확인필요_소감수',
+      ...CRITERIA.map((c) => `평가_${c.short}(3점)`),
+      '평가_합계(9점)',
+      '평가_메모',
+      '평가_기준제출',
       ...ALGORITHMS.flatMap((a) =>
         a.practiceOnly
           ? [`${a.name}_체험미션수(점수제외)`]
@@ -339,6 +351,19 @@ export const TeacherAdminDashboard: React.FC = () => {
         pasteTotalsAcross(historyOf(r)).count,
         pasteTotalsAcross(historyOf(r)).chars,
         countFlaggedReflections(r),
+        ...(() => {
+          const ev = evaluations[r.studentId];
+          if (!ev) return [...CRITERIA.map(() => ''), '', '', '미채점'];
+          const basis = historyOf(r).find((h) => h.id === ev.submissionId);
+          return [
+            ...CRITERIA.map((c) => ev[c.key]),
+            totalOf(ev),
+            ev.memo,
+            basis
+              ? new Date(basis.submittedAt).toLocaleString('ko-KR') + (basis.id === r.id ? ' (최신)' : ' (이전 제출)')
+              : '알 수 없음',
+          ];
+        })(),
         ...algCols,
       ]
         .map(escapeCsv)
@@ -450,6 +475,11 @@ export const TeacherAdminDashboard: React.FC = () => {
               학생 수행 과정 및 제출 결과 현황판
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">{cloudStatus}</p>
+            {evalNotice && (
+              <p role="alert" className="text-xs font-bold text-rose-700 mt-1">
+                {evalNotice}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
@@ -594,6 +624,7 @@ export const TeacherAdminDashboard: React.FC = () => {
                 <th className="py-3.5 px-3">미션 달성률</th>
                 <th className="py-3.5 px-3">퀴즈 점수</th>
                 <th className="py-3.5 px-3">탐구 소감</th>
+                <th className="py-3.5 px-3">평가</th>
                 <th className="py-3.5 px-4">6대 알고리즘별 수행 요약</th>
                 <th className="py-3.5 px-3">제출 시각</th>
                 <th className="py-3.5 px-4 text-right">상세 보기</th>
@@ -602,7 +633,7 @@ export const TeacherAdminDashboard: React.FC = () => {
             <tbody className="divide-y divide-slate-200/70">
               {combinedRecords.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-400">
+                  <td colSpan={9} className="py-12 text-center text-slate-400">
                     아직 제출된 학생 기록이 없습니다.
                   </td>
                 </tr>
@@ -703,6 +734,36 @@ export const TeacherAdminDashboard: React.FC = () => {
                               ⚠ 작성 과정 확인 {n}
                             </span>
                           ) : null;
+                        })()}
+                      </td>
+                      <td className="py-3.5 px-3">
+                        {(() => {
+                          const ev = evaluations[rec.studentId];
+                          if (!ev) {
+                            return (
+                              <span className="text-[11px] font-bold text-slate-400 bg-slate-100 px-2 py-0.5 rounded">
+                                미채점
+                              </span>
+                            );
+                          }
+                          return (
+                            <>
+                              <span
+                                className="inline-block text-[11px] font-bold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded"
+                                title={CRITERIA.map((c) => `${c.label} ${ev[c.key]}`).join(' · ')}
+                              >
+                                {totalOf(ev)} / 9점
+                              </span>
+                              {ev.submissionId !== rec.id && (
+                                <span
+                                  className="block mt-1 w-fit text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded"
+                                  title="이전 제출을 보고 매긴 평가입니다. 최신 제출을 다시 확인하세요."
+                                >
+                                  이전 제출 기준
+                                </span>
+                              )}
+                            </>
+                          );
                         })()}
                       </td>
                       <td className="py-3.5 px-4">
@@ -809,6 +870,14 @@ export const TeacherAdminDashboard: React.FC = () => {
             </div>
 
             <div className="p-5 overflow-y-auto space-y-4">
+              <EvaluationPanel
+                key={selectedStudent.id}
+                record={selectedStudent}
+                history={historyOf(selectedStudent)}
+                saved={evaluations[selectedStudent.studentId]}
+                isSample={selectedStudent.id.startsWith('sample_')}
+                onSaved={(ev) => setEvaluations((prev) => ({ ...prev, [ev.studentId]: ev }))}
+              />
               {(() => {
                 const list = historyOf(selectedStudent);
                 if (list.length < 2) return null;

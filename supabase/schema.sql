@@ -77,3 +77,24 @@ end $$;
 -- 6) 교사 계정 등록 (아래 이메일을 실제 선생님 이메일로 바꿔서 실행)
 --    계정 자체는 Authentication → Users → [Add user] 에서 같은 이메일로 만듭니다.
 -- insert into public.teachers (email) values ('teacher@example.com');
+
+-- 7) 교사 평가(채점) 저장용 표 (supabase/002_evaluations.sql 과 같은 내용)
+create table if not exists public.evaluations (
+  student_id    text primary key check (char_length(student_id) between 1 and 20),
+  submission_id uuid references public.submissions (id) on delete set null,
+  practice      smallint not null check (practice between 1 and 3),
+  concept       smallint not null check (concept between 1 and 3),
+  authenticity  smallint not null check (authenticity between 1 and 3),
+  memo          text not null default '' check (char_length(memo) <= 1000),
+  graded_by     text not null default coalesce(auth.jwt() ->> 'email', ''),
+  updated_at    timestamptz not null default now()
+);
+
+alter table public.evaluations enable row level security;
+
+drop policy if exists "teachers manage evaluations" on public.evaluations;
+create policy "teachers manage evaluations"
+  on public.evaluations for all
+  to authenticated
+  using (public.is_teacher())
+  with check (public.is_teacher());

@@ -1,6 +1,7 @@
 import { ALGORITHMS, SCORED_ALGORITHMS } from '../data/algorithms';
 import { supabase } from '../lib/supabase';
 import { isReflectionComplete } from './writingCheck';
+import type { Evaluation, Grade } from './grading';
 import {
   AlgorithmId,
   AlgorithmProgress,
@@ -290,6 +291,11 @@ export async function deleteSubmission(
   studentId: string
 ): Promise<{ ok: boolean; error?: string }> {
   deleteLocalSubmission(studentId);
+  const localEvals = loadLocalEvaluations();
+  if (localEvals[studentId]) {
+    delete localEvals[studentId];
+    saveLocalEvaluations(localEvals);
+  }
   if (!supabase) return { ok: true };
   // 보안 정책에 막히면 오류 없이 0건 삭제되므로, 지워진 행을 돌려받아 확인합니다.
   const { data, error } = await supabase
@@ -301,7 +307,111 @@ export async function deleteSubmission(
   if (!data || data.length === 0) {
     return { ok: false, error: '삭제된 기록이 없습니다. 교사 권한(teachers 명단)을 확인하세요.' };
   }
+  // 그 학생의 평가도 함께 지움 (평가 표가 아직 없으면 조용히 넘어감)
+  await supabase.from('evaluations').delete().eq('student_id', studentId);
   return { ok: true };
+}
+
+/* ───────── 교사 평가(채점) ───────── */
+
+const EVALUATIONS_KEY = 'ml_sim_evaluations_v1';
+
+interface EvaluationRow {
+  student_id: string;
+  submission_id: string | null;
+  practice: number;
+  concept: number;
+  authenticity: number;
+  memo: string;
+  graded_by?: string;
+  updated_at: string;
+}
+
+const toGrade = (n: number): Grade => (n >= 3 ? 3 : n <= 1 ? 1 : 2);
+
+function evalFromRow(r: EvaluationRow): Evaluation {
+  return {
+    studentId: r.student_id,
+    submissionId: r.submission_id,
+    practice: toGrade(r.practice),
+    concept: toGrade(r.concept),
+    authenticity: toGrade(r.authenticity),
+    memo: r.memo || '',
+    gradedBy: r.graded_by,
+    updatedAt: r.updated_at,
+  };
+}
+
+function loadLocalEvaluations(): Record<string, Evaluation> {
+  try {
+    return JSON.parse(localStorage.getItem(EVALUATIONS_KEY) || '{}') as Record<string, Evaluation>;
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalEvaluations(map: Record<string, Evaluation>): void {
+  try {
+    localStorage.setItem(EVALUATIONS_KEY, JSON.stringify(map));
+  } catch {
+    // 저장 공간 오류는 무시 (체험 모드)
+  }
+}
+
+const EVAL_TABLE_MISSING =
+  '평가를 저장할 표가 없습니다. Supabase SQL Editor에서 supabase/002_evaluations.sql 을 실행하세요.';
+
+function evalError(message: string): string {
+  return /evaluations/.test(message) && /(schema cache|does not exist|Could not find)/i.test(message)
+    ? EVAL_TABLE_MISSING
+    : message;
+}
+
+/** 교사용: 저장된 평가 전체 (학번 → 평가) */
+export async function fetchEvaluations(): Promise<{
+  evaluations: Record<string, Evaluation>;
+  error?: string;
+}> {
+  if (!supabase) return { evaluations: loadLocalEvaluations() };
+  const { data, error } = await supabase.from('evaluations').select('*');
+  if (error) return { evaluations: {}, error: evalError(error.message) };
+  const map: Record<string, Evaluation> = {};
+  for (const row of data as EvaluationRow[]) map[row.student_id] = evalFromRow(row);
+  return { evaluations: map };
+}
+
+/** 교사용: 평가 저장 (학번당 1건, 다시 저장하면 덮어씀) */
+export async function saveEvaluation(
+  ev: Omit<Evaluation, 'updatedAt' | 'gradedBy'>
+): Promise<{ ok: boolean; evaluation?: Evaluation; error?: string }> {
+  const updatedAt = new Date().toISOString();
+  if (!supabase) {
+    const saved: Evaluation = { ...ev, updatedAt };
+    const map = loadLocalEvaluations();
+    map[ev.studentId] = saved;
+    saveLocalEvaluations(map);
+    return { ok: true, evaluation: saved };
+  }
+  const { data, error } = await supabase
+    .from('evaluations')
+    .upsert(
+      {
+        student_id: ev.studentId,
+        submission_id: ev.submissionId,
+        practice: ev.practice,
+        concept: ev.concept,
+        authenticity: ev.authenticity,
+        memo: ev.memo.slice(0, 1000),
+        updated_at: updatedAt,
+      },
+      { onConflict: 'student_id' }
+    )
+    .select('*');
+  if (error) return { ok: false, error: evalError(error.message) };
+  if (!data || data.length === 0) {
+    return { ok: false, error: '저장되지 않았습니다. 교사 권한(teachers 명단)을 확인하세요.' };
+  }
+  return { ok: true, evaluation: evalFromRow((data as EvaluationRow[])[0]) };
 }
 
 const RAW_SAMPLE_SUBMISSIONS: StudentSubmissionRecord[] = [
