@@ -55,8 +55,54 @@ import {
   SAMPLE_SUBMISSIONS,
   SubmissionHistory,
 } from '../utils/storage';
-import { CRITERIA, Evaluation, GRADE_LABEL, totalOf } from '../utils/grading';
+import {
+  Evaluation,
+  MISSION_POINTS,
+  QUIZ_POINTS,
+  WRITING_PER_ALG,
+  WRITING_POINTS,
+  isLegacyEvaluation,
+  missionScoreOf,
+  quizScoreOf,
+  totalOf,
+  writingScoreOf,
+} from '../utils/grading';
 import { EvaluationPanel } from './EvaluationPanel';
+
+/** 평가 열 이름 (두 CSV 공통) */
+const GRADE_HEADERS = [
+  `미션(${MISSION_POINTS}점)`,
+  `퀴즈(${QUIZ_POINTS}점)`,
+  ...SCORED_ALGORITHMS.map((a) => `서술형_${a.name}(${WRITING_PER_ALG}점)`),
+  '붙여넣기감점',
+  `서술형(${WRITING_POINTS}점)`,
+  '총점(100점)',
+];
+
+/**
+ * 평가 열 값. 평가가 없거나 이전 9점 방식이면 미션·퀴즈(자동)만 채움.
+ * 평가가 있으면 채점한 제출 기준 점수를 씀.
+ */
+function gradeCells(r: StudentSubmissionRecord, ev?: Evaluation): (string | number)[] {
+  if (!ev || isLegacyEvaluation(ev)) {
+    return [missionScoreOf(r), quizScoreOf(r), ...SCORED_ALGORITHMS.map(() => ''), '', '', ''];
+  }
+  return [
+    ev.missionScore,
+    ev.quizScore,
+    ...SCORED_ALGORITHMS.map((a) => ((ev.writing?.[a.id] ?? 0) / 10) * WRITING_PER_ALG),
+    ev.penalty ? -ev.penalty : 0,
+    writingScoreOf(ev.writing, ev.penalty),
+    totalOf(ev),
+  ];
+}
+
+/** 평가 상태 문구 */
+function gradeStatus(r: StudentSubmissionRecord, ev?: Evaluation): string {
+  if (!ev) return '미채점';
+  if (isLegacyEvaluation(ev)) return '이전 9점 방식 평가 · 다시 채점 필요';
+  return ev.submissionId === r.id ? '채점완료' : '채점완료(이전 제출 기준 · 최신 제출 확인 필요)';
+}
 
 /** CSV를 엑셀에서 한글이 깨지지 않게(BOM) 내려받기 */
 function saveCsv(headers: string[], rows: string[], kind: string) {
@@ -301,9 +347,9 @@ export const TeacherAdminDashboard: React.FC = () => {
       '모든제출_붙여넣기_횟수',
       '모든제출_붙여넣기_글자수',
       '작성과정_확인필요_소감수',
-      ...CRITERIA.map((c) => `평가_${c.short}(3점)`),
-      '평가_합계(9점)',
+      ...GRADE_HEADERS.map((h) => `평가_${h}`),
       '평가_메모',
+      '평가_상태',
       '평가_기준제출',
       ...ALGORITHMS.flatMap((a) =>
         a.practiceOnly
@@ -365,12 +411,12 @@ export const TeacherAdminDashboard: React.FC = () => {
         countFlaggedReflections(r),
         ...(() => {
           const ev = evaluations[r.studentId];
-          if (!ev) return [...CRITERIA.map(() => ''), '', '', '미채점'];
+          if (!ev) return [...gradeCells(r), '', '미채점', ''];
           const basis = historyOf(r).find((h) => h.id === ev.submissionId);
           return [
-            ...CRITERIA.map((c) => ev[c.key]),
-            totalOf(ev),
+            ...gradeCells(r, ev),
             ev.memo,
+            gradeStatus(r, ev),
             basis
               ? new Date(basis.submittedAt).toLocaleString('ko-KR') + (basis.id === r.id ? ' (최신)' : ' (이전 제출)')
               : '알 수 없음',
@@ -392,9 +438,7 @@ export const TeacherAdminDashboard: React.FC = () => {
       '학번',
       '이름',
       '학반',
-      ...CRITERIA.map((c) => `${c.short}(3점)`),
-      ...CRITERIA.map((c) => `${c.short}_등급`),
-      '합계(9점)',
+      ...GRADE_HEADERS,
       '메모',
       '평가상태',
       '평가일시',
@@ -402,19 +446,15 @@ export const TeacherAdminDashboard: React.FC = () => {
     const sorted = [...combinedRecords].sort((a, b) => a.studentId.localeCompare(b.studentId, 'ko'));
     const rows = sorted.map((r) => {
       const ev = evaluations[r.studentId];
-      const cells: (string | number)[] = ev
-        ? [
-            r.studentId,
-            r.name,
-            r.schoolClass,
-            ...CRITERIA.map((c) => ev[c.key]),
-            ...CRITERIA.map((c) => GRADE_LABEL[ev[c.key]]),
-            totalOf(ev),
-            ev.memo,
-            ev.submissionId === r.id ? '채점완료' : '채점완료(이전 제출 기준 · 최신 제출 확인 필요)',
-            new Date(ev.updatedAt).toLocaleString('ko-KR'),
-          ]
-        : [r.studentId, r.name, r.schoolClass, ...CRITERIA.map(() => ''), ...CRITERIA.map(() => ''), '', '', '미채점', ''];
+      const cells: (string | number)[] = [
+        r.studentId,
+        r.name,
+        r.schoolClass,
+        ...gradeCells(r, ev),
+        ev?.memo ?? '',
+        gradeStatus(r, ev),
+        ev ? new Date(ev.updatedAt).toLocaleString('ko-KR') : '',
+      ];
       return cells.map(escapeCsv).join(',');
     });
     saveCsv(headers, rows, '평가결과');
@@ -794,13 +834,23 @@ export const TeacherAdminDashboard: React.FC = () => {
                               </span>
                             );
                           }
+                          if (isLegacyEvaluation(ev)) {
+                            return (
+                              <span
+                                className="text-[11px] font-bold text-amber-800 bg-amber-100 px-2 py-0.5 rounded"
+                                title="이전 9점(상·중·하) 방식으로 매긴 평가입니다. 100점 방식으로 다시 저장하세요."
+                              >
+                                다시 채점
+                              </span>
+                            );
+                          }
                           return (
                             <>
                               <span
                                 className="inline-block text-[11px] font-bold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded"
-                                title={CRITERIA.map((c) => `${c.label} ${ev[c.key]}`).join(' · ')}
+                                title={`미션 ${ev.missionScore} · 퀴즈 ${ev.quizScore} · 서술형 ${writingScoreOf(ev.writing, ev.penalty)}`}
                               >
-                                {totalOf(ev)} / 9점
+                                {totalOf(ev)} / 100점
                               </span>
                               {ev.submissionId !== rec.id && (
                                 <span

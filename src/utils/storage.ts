@@ -1,7 +1,8 @@
 import { ALGORITHMS, SCORED_ALGORITHMS } from '../data/algorithms';
 import { supabase } from '../lib/supabase';
 import { isReflectionComplete } from './writingCheck';
-import type { AiDraft, Evaluation, Grade } from './grading';
+import { totalOf, writingScoreOf } from './grading';
+import type { AiDraft, Evaluation, WritingLevel } from './grading';
 import {
   AlgorithmId,
   AlgorithmProgress,
@@ -314,31 +315,45 @@ export async function deleteSubmission(
 
 /* ───────── 교사 평가(채점) ───────── */
 
-const EVALUATIONS_KEY = 'ml_sim_evaluations_v1';
+const EVALUATIONS_KEY = 'ml_sim_evaluations_v2';
 
 interface EvaluationRow {
   student_id: string;
   submission_id: string | null;
-  practice: number;
-  concept: number;
-  authenticity: number;
+  practice: number | null;
+  concept: number | null;
+  authenticity: number | null;
+  writing: Record<string, number> | null;
+  penalty: number | null;
+  mission_score: number | string | null;
+  quiz_score: number | string | null;
   memo: string;
   graded_by?: string;
   updated_at: string;
 }
 
-const toGrade = (n: number): Grade => (n >= 3 ? 3 : n <= 1 ? 1 : 2);
+const LEVELS: WritingLevel[] = [10, 8, 6, 4, 2, 0];
+const toLevel = (n: unknown): WritingLevel =>
+  LEVELS.find((l) => l === Number(n)) ?? (Number(n) >= 10 ? 10 : 0);
 
 function evalFromRow(r: EvaluationRow): Evaluation {
+  const writing = r.writing
+    ? Object.fromEntries(Object.entries(r.writing).map(([k, v]) => [k, toLevel(v)]))
+    : null;
   return {
     studentId: r.student_id,
     submissionId: r.submission_id,
-    practice: toGrade(r.practice),
-    concept: toGrade(r.concept),
-    authenticity: toGrade(r.authenticity),
+    writing,
+    penalty: Number(r.penalty) || 0,
+    missionScore: Number(r.mission_score) || 0,
+    quizScore: Number(r.quiz_score) || 0,
     memo: r.memo || '',
     gradedBy: r.graded_by,
     updatedAt: r.updated_at,
+    legacy:
+      !writing && r.practice != null
+        ? { practice: r.practice, concept: r.concept ?? 0, authenticity: r.authenticity ?? 0 }
+        : undefined,
   };
 }
 
@@ -360,11 +375,18 @@ function saveLocalEvaluations(map: Record<string, Evaluation>): void {
 
 const EVAL_TABLE_MISSING =
   '평가를 저장할 표가 없습니다. Supabase SQL Editor에서 supabase/002_evaluations.sql 을 실행하세요.';
+const EVAL_COLUMNS_MISSING =
+  '100점 배점용 칸이 아직 없습니다. Supabase SQL Editor에서 supabase/003_evaluations_100.sql 을 실행하세요.';
 
 function evalError(message: string): string {
-  return /evaluations/.test(message) && /(schema cache|does not exist|Could not find)/i.test(message)
-    ? EVAL_TABLE_MISSING
-    : message;
+  if (/evaluations/.test(message) && /(schema cache|does not exist|Could not find)/i.test(message)) {
+    return /column/i.test(message) ? EVAL_COLUMNS_MISSING : EVAL_TABLE_MISSING;
+  }
+  if (/(writing|penalty|mission_score|quiz_score|total_score)/.test(message) && /column/i.test(message)) {
+    return EVAL_COLUMNS_MISSING;
+  }
+  if (/null value in column "(practice|concept|authenticity)"/.test(message)) return EVAL_COLUMNS_MISSING;
+  return message;
 }
 
 /** 교사용: 저장된 평가 전체 (학번 → 평가) */
@@ -418,7 +440,7 @@ export async function requestAiGrade(
 
 /** 교사용: 평가 저장 (학번당 1건, 다시 저장하면 덮어씀) */
 export async function saveEvaluation(
-  ev: Omit<Evaluation, 'updatedAt' | 'gradedBy'>
+  ev: Omit<Evaluation, 'updatedAt' | 'gradedBy' | 'legacy'>
 ): Promise<{ ok: boolean; evaluation?: Evaluation; error?: string }> {
   const updatedAt = new Date().toISOString();
   if (!supabase) {
@@ -434,9 +456,15 @@ export async function saveEvaluation(
       {
         student_id: ev.studentId,
         submission_id: ev.submissionId,
-        practice: ev.practice,
-        concept: ev.concept,
-        authenticity: ev.authenticity,
+        practice: null,
+        concept: null,
+        authenticity: null,
+        writing: ev.writing,
+        penalty: ev.penalty,
+        mission_score: ev.missionScore,
+        quiz_score: ev.quizScore,
+        writing_score: writingScoreOf(ev.writing, ev.penalty),
+        total_score: totalOf(ev),
         memo: ev.memo.slice(0, 1000),
         updated_at: updatedAt,
       },

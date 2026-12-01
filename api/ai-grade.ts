@@ -30,46 +30,42 @@ const SCORED: Record<string, string> = {
   kmeans: 'K-평균 군집화',
 };
 
-const RUBRIC = `평가 항목과 기준 (상 3 · 중 2 · 하 1)
+const RUBRIC = `채점 기준: 알고리즘마다 서술형 충실도를 6단계로 매깁니다 (각 10점 만점)
+학생은 알고리즘마다 "실습해 본 내용"과 "알게 된 내용" 두 칸을 씁니다. (이전 형식은 "탐구 소감" 한 칸)
 
-① 실습 수행
-- 상: 미션 80% 이상, 바꾼 조건과 결과(숫자·모양)를 구체적으로 씀
-- 중: 미션 50% 이상, 결과를 썼지만 막연함
-- 하: 미션 50% 미만이거나 실습 내용이 거의 없음
+- 10 매우 우수: 바꾼 조건과 결과(수치·모양)를 구체적으로 쓰고, 그 결과가 나온 원리를 정확히 설명함
+- 8 우수: 두 칸 모두 구체적이지만 실험값 근거나 원리 설명 중 하나가 약함
+- 6 보통: 두 칸 모두 썼지만 일반적이고 막연한 설명 위주
+- 4 미흡: 한 칸만 의미 있게 썼거나, 개념 오류가 있음
+- 2 매우 미흡: 한두 문장 수준의 형식적인 기록, 실험과 관련이 적음
+- 0 미작성: 두 칸 모두 비었거나 내용이 없음
 
-② 개념 이해
-- 상: 퀴즈 80% 이상, 결과가 왜 그렇게 나왔는지 원리로 설명
-- 중: 퀴즈 50% 이상, 개념을 썼지만 설명이 부족함
-- 하: 퀴즈 50% 미만이거나 개념 오류가 있음
-
-③ 탐구 기록의 진정성
-- 상: 자기 실험값을 근거로 자기 말로 씀, 붙여넣기 없음
-- 중: 내용은 맞지만 일반적인 설명 위주
-- 하: 붙여넣기 기록이 있거나 실험과 무관한 글`;
+미션(30점)과 퀴즈(20점)는 앱이 자동으로 계산하므로 채점하지 않습니다. 참고로만 보세요.
+붙여넣기 감점은 교사가 따로 정하므로 단계에 반영하지 마세요.`;
 
 const SYSTEM = `당신은 고등학교 정보 교사의 수행평가 채점을 돕는 보조자입니다.
-학생이 기계학습 시뮬레이터로 실습한 뒤 쓴 서술형 기록을 주어진 기준표로 읽고, 항목별 추천 등급의 초안을 만듭니다.
+학생이 기계학습 시뮬레이터로 실습한 뒤 쓴 서술형 기록을 주어진 기준표로 읽고, 알고리즘별 서술형 충실도 단계의 초안을 만듭니다.
 최종 등급은 교사가 정하므로, 교사가 빨리 확인할 수 있게 이유를 짧고 구체적으로 쓰세요.
 
 - 근거(evidence)에는 학생이 실제로 쓴 문장을 짧게 그대로 인용하세요. 인용할 문장이 없으면 "인용할 내용 없음"이라고 쓰세요.
-- 서술형이 비어 있거나 매우 짧으면 그 사실을 이유에 적고 낮은 등급을 주세요.
-- 글이 AI로 쓰였는지는 판정하지 마세요. 붙여넣기 기록은 사실로만 반영하고, 자기 글을 옮긴 경우일 수 있으니 교사 확인이 필요하다고 적으세요.
+- 서술형이 비어 있거나 매우 짧으면 그 사실을 이유에 적고 낮은 단계를 주세요.
+- 글이 AI로 쓰였는지는 판정하지 마세요. 붙여넣기 기록이 있으면 종합 의견에 사실로만 적고, 자기 글을 옮긴 경우일 수 있으니 교사 확인이 필요하다고 적으세요.
 - 이유와 종합 의견은 한국어 존댓말로, 각각 두 문장 이내로 쓰세요.`;
 
-const Criterion = z.object({
-  grade: z.enum(['상', '중', '하']),
+const LEVEL_VALUES = ['10', '8', '6', '4', '2', '0'] as const;
+
+const AlgScore = z.object({
+  level: z.enum(LEVEL_VALUES),
   reason: z.string(),
   evidence: z.string(),
 });
 
 const GradeDraft = z.object({
-  practice: Criterion,
-  concept: Criterion,
-  authenticity: Criterion,
+  writing: z.object(
+    Object.fromEntries(Object.keys(SCORED).map((id) => [id, AlgScore])) as Record<string, typeof AlgScore>
+  ),
   overall_comment: z.string(),
 });
-
-const GRADE_NUM = { 상: 3, 중: 2, 하: 1 } as const;
 
 type NoteStats = { pasteCount?: number; pastedChars?: number };
 type Progress = {
@@ -111,7 +107,7 @@ function buildStudentText(row: {
         }`
       : `  탐구 소감: ${(p.reflection ?? '').trim() || '(작성 안 함)'}`;
     parts.push(
-      `[${name}] 미션 ${p.completedMissions?.length ?? 0}/3, 퀴즈 ${p.quizScore ?? 0}/3\n${notes}`
+      `[${name} (id: ${id})] 미션 ${p.completedMissions?.length ?? 0}/3, 퀴즈 ${p.quizScore ?? 0}/3\n${notes}`
     );
   }
   const quizPct = row.quiz_max_score > 0 ? Math.round((row.quiz_total_score / row.quiz_max_score) * 100) : 0;
@@ -181,18 +177,12 @@ export async function POST(request: Request): Promise<Response> {
   if ('error' in result) return json(result.status, { error: result.error });
 
   const { draft, model } = result;
-  const toResult = (c: z.infer<typeof Criterion>) => ({
-    grade: GRADE_NUM[c.grade],
-    reason: c.reason,
-    evidence: c.evidence,
-  });
-  return json(200, {
-    practice: toResult(draft.practice),
-    concept: toResult(draft.concept),
-    authenticity: toResult(draft.authenticity),
-    overallComment: draft.overall_comment,
-    model,
-  });
+  const writing: Record<string, { score: number; reason: string; evidence: string }> = {};
+  for (const id of Object.keys(SCORED)) {
+    const c = draft.writing[id];
+    if (c) writing[id] = { score: Number(c.level), reason: c.reason, evidence: c.evidence };
+  }
+  return json(200, { writing, overallComment: draft.overall_comment, model });
 }
 
 type GradeResult =
@@ -234,26 +224,29 @@ async function gradeWithClaude(prompt: string): Promise<GradeResult> {
 }
 
 /* ───────── Gemini (GEMINI_API_KEY, Google AI Studio 키) ───────── */
-const CRITERION_SCHEMA = {
+const ALG_SCORE_SCHEMA = {
   type: 'object',
   properties: {
-    grade: { type: 'string', enum: ['상', '중', '하'] },
+    level: { type: 'string', enum: [...LEVEL_VALUES] },
     reason: { type: 'string' },
     evidence: { type: 'string' },
   },
-  required: ['grade', 'reason', 'evidence'],
+  required: ['level', 'reason', 'evidence'],
   additionalProperties: false,
 };
 
 const GRADE_DRAFT_SCHEMA = {
   type: 'object',
   properties: {
-    practice: CRITERION_SCHEMA,
-    concept: CRITERION_SCHEMA,
-    authenticity: CRITERION_SCHEMA,
+    writing: {
+      type: 'object',
+      properties: Object.fromEntries(Object.keys(SCORED).map((id) => [id, ALG_SCORE_SCHEMA])),
+      required: Object.keys(SCORED),
+      additionalProperties: false,
+    },
     overall_comment: { type: 'string' },
   },
-  required: ['practice', 'concept', 'authenticity', 'overall_comment'],
+  required: ['writing', 'overall_comment'],
   additionalProperties: false,
 };
 
